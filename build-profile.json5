@@ -1,0 +1,56 @@
+{
+  "app": {
+    "signingConfigs": [
+      {
+        "name": "default",
+        "type": "HarmonyOS",
+        "material": {
+          "certpath": "C:\\Users\\86187\\.ohos\\config\\default_AIchatRobot_hv7JQ6pvzaEzc2J4VR52fT99FieFRP9aa_aT9LWUGGM=.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "0000001B8247EF680BFF82F981564B98D25B9F3EA3F8A7D63F597E4C02C97A32F53FA235D0E01476A55335",
+          "profile": "C:\\Users\\86187\\.ohos\\config\\default_AIchatRobot_hv7JQ6pvzaEzc2J4VR52fT99FieFRP9aa_aT9LWUGGM=.p7b",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "C:\\Users\\86187\\.ohos\\config\\default_AIchatRobot_hv7JQ6pvzaEzc2J4VR52fT99FieFRP9aa_aT9LWUGGM=.p12",
+          "storePassword": "0000001B8900281A0466BD83DBA6847C2B813D4D4EC65764E918DD069411F94B71A7DE8793A4E4D3D5FF04"
+        }
+      }
+    ],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "targetSdkVersion": "6.0.1(21)",
+        "compatibleSdkVersion": "4.0.0(10)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": false
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug",
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}
