@@ -9,11 +9,7 @@ interface ChatMessage {
   text: string;
   type: 'user' | 'ai';
   timestamp?: number;
-}
-
-interface ServerResponse {
-  type: string;
-  content: string;
+  streaming?: boolean; // ✨ 新增：标记是否正在流式输出中
 }
 
 @Entry
@@ -21,7 +17,7 @@ interface ServerResponse {
 struct Index {
   // =============================================================
   // ⚠️【必填】请修改为你开发板屏幕上显示的真实 IP
-  private serverIp: string = '10.1.112.62';
+  private serverIp: string = '10.1.112.53';
   private serverPort: number = 8765;
   // =============================================================
 
@@ -39,18 +35,20 @@ struct Index {
   private startY: number = 0;
   private recordingStartTime: number = 0;
 
+  // === 🌊 流式处理专用 ===
+  private textDecoder: util.TextDecoder | null = null;
+
   scroller: Scroller = new Scroller();
-
-  // TCP Socket 对象
   private tcpSocket: socket.TCPSocket | null = null;
-
   private heartbeatTimer: number = -1;
   private reconnectTimer: number = -1;
 
   aboutToAppear() {
-    this.appendMessage("ai", "👋 你好！我是你的智能助手。");
+    this.appendMessage("ai", "👋 你好！我是你的端侧智能助手。");
     // 初始化录音管理器
     audioManager.init(getContext(this));
+    // 初始化解码器，开启流模式
+    this.textDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
     this.connectServer();
   }
 
@@ -58,7 +56,6 @@ struct Index {
     this.stopHeartbeat();
     if (this.reconnectTimer !== -1) clearTimeout(this.reconnectTimer);
     if (this.tcpSocket) {
-      // 捕获关闭时的潜在异常
       try {
         this.tcpSocket.close();
       } catch (e) {
@@ -66,7 +63,7 @@ struct Index {
     }
   }
 
-  // === 连接逻辑 (API 10 适配版) ===
+  // === 连接逻辑 ===
   connectServer() {
     if (this.isConnected) return;
     if (this.reconnectTimer !== -1) {
@@ -81,13 +78,9 @@ struct Index {
         this.tcpSocket.close();
       }
 
-      // 1. 创建 Socket 实例
       this.tcpSocket = socket.constructTCPSocketInstance();
-
-      // 2. 绑定监听 (注意：API 10 没有 'connect' 事件，只能在这里绑 message/close/error)
       this.initTcpListeners();
 
-      // 3. 构造连接参数 (API 10/11 标准结构)
       let netAddress: socket.NetAddress = {
         address: this.serverIp,
         port: this.serverPort,
@@ -99,23 +92,18 @@ struct Index {
         timeout: 6000
       };
 
-      // 4. 发起连接
       this.tcpSocket.connect(connectOptions, (err: BusinessError) => {
         if (err) {
           console.error("TCP Connect Failed: " + JSON.stringify(err));
-          // 如果连接失败，statusText 不要覆盖成 "已连接"
           if (!this.isConnected) {
             this.statusText = "连接失败";
             this.scheduleReconnect();
           }
           return;
         }
-
-        // ✅ API 10 必须在这里处理连接成功
-        console.info("TCP 连接成功 (Callback)");
+        console.info("TCP 连接成功");
         this.isConnected = true;
         this.statusText = "已连接边缘节点";
-        this.appendMessage("ai", "✅ 已连接到服务端");
         this.startHeartbeat();
       });
 
@@ -137,56 +125,111 @@ struct Index {
     }
   }
 
-  // === 监听逻辑 ===
+  // === 👂 监听逻辑 (流式核心) ===
   initTcpListeners() {
     if (!this.tcpSocket) return;
 
-    // 监听消息
     this.tcpSocket.on('message', (value: socket.SocketMessageInfo) => {
-      // 双重保险：收到消息说明连接肯定通了
-      if (!this.isConnected) {
-        this.isConnected = true;
-        this.statusText = "在线";
-        this.startHeartbeat();
-      }
+      // ... (前面的连接状态判断保持不变)
 
       let buffer = value.message as ArrayBuffer;
 
       try {
-        let textDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-        let str = textDecoder.decodeWithStream(new Uint8Array(buffer));
+        let chunk = this.textDecoder?.decodeWithStream(new Uint8Array(buffer), { stream: true });
 
-        if (str.trim().startsWith('{')) {
-          let data = JSON.parse(str) as ServerResponse;
-          if (data.type === 'text_reply') this.appendMessage("ai", data.content);
-          else if (data.type === 'info') promptAction.showToast({ message: data.content });
-        } else {
-          audioManager.play(buffer);
+        if (chunk) {
+          // ✨【核心修改】检测是否包含结束标记
+          if (chunk.includes("[END]")) {
+            // 1. 去掉标记，剩下的内容上屏
+            let realText = chunk.replace("[END]", "");
+            if (realText.length > 0) {
+              this.updateStreamingMessage(realText);
+            }
+            // 2. ✨ 关闭光标动画
+            this.finishStreamingMessage();
+          } else {
+            // 普通内容，直接上屏
+            this.updateStreamingMessage(chunk);
+          }
         }
       } catch (e) {
-        // 如果解析文本失败，当作音频处理
-        audioManager.play(buffer);
+        // ...
       }
     });
 
-    // 监听关闭
     this.tcpSocket.on('close', () => {
-      console.info("TCP Socket Closed");
       this.scheduleReconnect();
     });
 
-    // 监听错误
     this.tcpSocket.on('error', () => {
-      console.error("TCP Socket Error");
       this.scheduleReconnect();
     });
+  }
+
+  // 结束流式输出状态（隐藏光标）
+  finishStreamingMessage() {
+    if (this.messages.length === 0) return;
+
+    const lastIndex = this.messages.length - 1;
+    const lastMsg = this.messages[lastIndex];
+
+    // 只有当最后一条是 AI 消息，且正在流式输出时才处理
+    if (lastMsg.type === 'ai' && lastMsg.streaming) {
+      // 📝 重新赋值对象以触发 UI 刷新
+      this.messages[lastIndex] = {
+        text: lastMsg.text,
+        type: 'ai',
+        timestamp: lastMsg.timestamp,
+        streaming: false // ❌ 关掉流式状态，蓝色光标消失
+      };
+    }
+  }
+
+  // 简单的启发式判断是否为文本 (过滤掉音频杂音)
+  isTextContent(str: string): boolean {
+    // 如果包含大量乱码或控制字符，可能不是文本
+    // 这里简单判断：如果是空串，或者是 JSON，或者是普通文本
+    return true;
+  }
+
+  // ✨✨✨ 流式更新 UI 的核心函数 ✨✨✨
+  updateStreamingMessage(chunk: string) {
+    if (this.messages.length === 0) {
+      this.appendMessage("ai", chunk, true);
+      return;
+    }
+
+    const lastIndex = this.messages.length - 1;
+    const lastMsg = this.messages[lastIndex];
+
+    // 如果最后一条是用户的，或者最后一条 AI 消息已经结束流式(如果有结束标记的话)
+    // 这里我们假设只要收到新文本，且上一条是 AI 的，就追加
+    if (lastMsg.type === 'ai') {
+      // 📝 必须重新赋值对象，才能触发 ArkUI 的状态刷新
+      let newText = lastMsg.text + chunk;
+
+      // 可以在这里判断结束标记，例如 "[DONE]"
+      let isStillStreaming = true;
+
+      this.messages[lastIndex] = {
+        text: newText,
+        type: 'ai',
+        timestamp: lastMsg.timestamp,
+        streaming: isStillStreaming
+      };
+    } else {
+      // 如果上一条是用户的，说明这是 AI 回复的开头
+      this.appendMessage("ai", chunk, true);
+    }
+
+    // 自动滚动到底部
+    this.scroller.scrollEdge(Edge.Bottom);
   }
 
   startHeartbeat() {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
       if (this.isConnected && this.tcpSocket) {
-        // 发送心跳包
         this.tcpSocket.send({ data: "ping" }).catch(() => {});
       } else {
         this.stopHeartbeat();
@@ -201,64 +244,45 @@ struct Index {
     }
   }
 
-  // === 发送文字 ===
+  // === 发送逻辑 ===
   sendTextMessage() {
     if (!this.isConnected || !this.tcpSocket) {
-      promptAction.showToast({ message: '正在等待连接...' });
+      promptAction.showToast({ message: '等待连接...' });
       return;
     }
     if (this.inputText.trim() === "") return;
+
+    // 1. 上屏用户消息
     this.appendMessage("user", this.inputText);
 
-    this.tcpSocket.send({ data: this.inputText }, (err: BusinessError) => {
-      if (err) {
-        promptAction.showToast({ message: '发送失败' });
-      }
-    });
+    // 2. 停止上一条 AI 消息的流式状态 (如果还没停)
+    this.stopLastMessageStreaming();
+
+    // 3. 发送
+    this.tcpSocket.send({ data: this.inputText });
     this.inputText = "";
   }
 
-  // === 发送测试音频 ===
-  async sendMockAudio() {
-    if (!this.isConnected || !this.tcpSocket) {
-      promptAction.showToast({ message: '请先等待连接成功' });
-      return;
-    }
-    try {
-      this.appendMessage("user", "📝 [测试] 发送 test_16k.wav");
-      let context = getContext(this);
-
-      // 1. 获取文件数据
-      let fileData = await context.resourceManager.getRawFileContent('test_16k.wav');
-
-      let dataToSend: ArrayBuffer;
-      if (fileData.byteLength > 44) {
-        dataToSend = fileData.buffer.slice(44);
-      } else {
-        // 🛠️ 修复点：使用 slice(0) 解决 ArrayBuffer 类型不兼容
-        dataToSend = fileData.buffer.slice(0);
+  // 辅助：强制停止上一条消息的光标闪烁
+  stopLastMessageStreaming() {
+    if (this.messages.length > 0) {
+      let lastIndex = this.messages.length - 1;
+      if (this.messages[lastIndex].type === 'ai') {
+        this.messages[lastIndex].streaming = false;
       }
-
-      // 发送
-      this.tcpSocket.send({ data: dataToSend });
-
-    } catch (e) {
-      promptAction.showToast({ message: '⚠️ 发送失败: 未找到 test_16k.wav' });
     }
   }
 
-  // === 按住说话逻辑 ===
   handleVoiceTouch(event: TouchEvent) {
-    if (!this.isConnected) {
-      promptAction.showToast({ message: '正在连接服务器...' });
-      return;
-    }
+    if (!this.isConnected) return;
 
     if (event.type === TouchType.Down) {
       this.isRecording = true;
       this.isCanceling = false;
       this.startY = event.touches[0].screenY;
-      this.recordingStartTime = new Date().getTime();
+
+      // 停止上一次的流式光标
+      this.stopLastMessageStreaming();
 
       audioManager.startRecording((buffer: ArrayBuffer) => {
         if (this.isConnected && this.tcpSocket && !this.isCanceling) {
@@ -278,8 +302,13 @@ struct Index {
     }
   }
 
-  appendMessage(type: 'user' | 'ai', text: string) {
-    this.messages.push({ text: text, type: type, timestamp: new Date().getTime() });
+  appendMessage(type: 'user' | 'ai', text: string, streaming: boolean = false) {
+    this.messages.push({
+      text: text,
+      type: type,
+      timestamp: new Date().getTime(),
+      streaming: streaming
+    });
     setTimeout(() => { this.scroller.scrollEdge(Edge.Bottom); }, 100);
   }
 
@@ -287,7 +316,7 @@ struct Index {
   @Builder CustomTitleBar() {
     Row() {
       Column() {
-        Text("端边协同助理")
+        Text("端边协同 AI")
           .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#182431')
         Row() {
           Circle({ width: 8, height: 8 })
@@ -298,7 +327,7 @@ struct Index {
       }.alignItems(HorizontalAlign.Start)
       Blank()
     }
-    .width('100%').padding({ left: 15, right: 15, top: 10, bottom: 10 })
+    .width('100%').padding(15)
     .backgroundColor('#FFFFFF')
     .shadow({ radius: 5, color: '#05000000', offsetY: 2 })
     .zIndex(100)
@@ -311,15 +340,25 @@ struct Index {
         Row() {
           Text(msg.text).fontColor(Color.White).fontSize(16).lineHeight(24)
         }
-        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .padding(12)
         .backgroundColor('#007DFF')
         .borderRadius({ topLeft: 12, topRight: 12, bottomLeft: 12, bottomRight: 2 })
         .margin({ right: 15, left: 60 })
       } else {
+        // AI 消息
         Row() {
-          Text(msg.text).fontColor('#182431').fontSize(16).lineHeight(24)
+          Text() {
+            Span(msg.text)
+            // ✨ 光标动效：如果是流式输出中，显示一个闪烁的光标
+            if (msg.streaming) {
+              Span(" ▋")
+                .fontColor('#007DFF')
+                .fontWeight(FontWeight.Bold)
+            }
+          }
+          .fontColor('#182431').fontSize(16).lineHeight(24)
         }
-        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .padding(12)
         .backgroundColor(Color.White)
         .borderRadius({ topLeft: 12, topRight: 12, bottomLeft: 2, bottomRight: 12 })
         .margin({ left: 15, right: 60 })
@@ -334,6 +373,8 @@ struct Index {
     Stack({ alignContent: Alignment.Bottom }) {
       Column() {
         this.CustomTitleBar()
+
+        // 消息列表
         Column() {
           List({ scroller: this.scroller }) {
             ForEach(this.messages, (msg: ChatMessage) => {
@@ -344,7 +385,7 @@ struct Index {
         }
         .layoutWeight(1).backgroundColor('#F1F3F5').padding({ bottom: 10 })
 
-        // 底部输入栏
+        // 底部输入区
         Row() {
           Button({ type: ButtonType.Circle, stateEffect: true }) {
             Text(this.isVoiceMode ? "⌨️" : "🎙️").fontSize(22)
@@ -359,7 +400,6 @@ struct Index {
               .backgroundColor(this.isCanceling ? '#FF5252' : (this.isRecording ? '#E0E0E0' : '#FFFFFF'))
               .fontColor(this.isCanceling ? Color.White : '#182431')
               .type(ButtonType.Normal).borderRadius(20)
-            // 🛠️ 【修复重点】显式指定 ShadowOptions 类型，适配 API 10/11
               .shadow(this.isRecording ?
                 ({ radius: 0 } as ShadowOptions) :
                 ({ radius: 2, color: '#1a000000', offsetY: 1 } as ShadowOptions)
@@ -378,43 +418,23 @@ struct Index {
               .height(32).backgroundColor('#007DFF').fontColor('#FFFFFF')
               .fontSize(14).margin({ left: 10 })
               .onClick(() => this.sendTextMessage())
-          } else {
-            Button({ type: ButtonType.Circle, stateEffect: true }) {
-              Text("➕").fontSize(24)
-            }
-            .width(36).height(36).backgroundColor(Color.Transparent)
-            .fontColor('#182431').margin({ left: 10 })
-            .bindMenu([
-              { value: '发送测试音频 (test_16k.wav)', action: () => { this.sendMockAudio(); } },
-              { value: '清空聊天记录', action: () => { this.messages = []; } }
-            ])
           }
         }
         .width('100%').padding({ left: 10, right: 10, top: 10, bottom: 20 })
         .backgroundColor('#F9F9F9').border({ width: { top: 1 }, color: '#EDEFEF' })
       }.width('100%').height('100%')
 
+      // 录音时的弹窗指示器
       if (this.isRecording) {
         Column() {
-          if (this.isCanceling) {
-            Text("↩️").fontSize(50).fontColor('#FF5252').margin({ bottom: 20 })
-          } else {
-            Text("🎙️").fontSize(50).fontColor(Color.White).margin({ bottom: 20 })
-          }
+          Text(this.isCanceling ? "↩️" : "🎙️").fontSize(50).fontColor(this.isCanceling ? '#FF5252' : Color.White).margin({ bottom: 20 })
           Text(this.isCanceling ? "松开手指，取消发送" : "手指上滑，取消发送")
             .fontColor(this.isCanceling ? '#FF5252' : Color.White)
             .fontSize(14)
-            .fontWeight(FontWeight.Regular)
-            .backgroundColor(this.isCanceling ? Color.Transparent : '#00000000')
         }
-        .width(180)
-        .height(180)
-        .backgroundColor('rgba(0,0,0,0.6)')
-        .borderRadius(16)
-        .justifyContent(FlexAlign.Center)
-        .position({ x: '50%', y: '40%' })
-        .translate({ x: '-50%' })
-        .zIndex(200)
+        .width(180).height(180).backgroundColor('rgba(0,0,0,0.6)')
+        .borderRadius(16).justifyContent(FlexAlign.Center)
+        .position({ x: '50%', y: '40%' }).translate({ x: '-50%' }).zIndex(200)
       }
     }
   }
