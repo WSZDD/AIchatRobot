@@ -5,9 +5,10 @@ export class AudioManager {
   private audioRenderer: audio.AudioRenderer | undefined = undefined;
   private isRealDevice: boolean = false;
 
+  // 初始化方法
   async init(context: Context) {
     try {
-      // 1. 配置播放器参数 (AudioRendererOptions)
+      // 1. 配置播放器参数
       let rendererOptions: audio.AudioRendererOptions = {
         streamInfo: {
           samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
@@ -17,16 +18,17 @@ export class AudioManager {
         },
         rendererInfo: {
           content: audio.ContentType.CONTENT_TYPE_SPEECH,
-          usage: audio.StreamUsage.STREAM_USAGE_MEDIA,
+          usage: audio.StreamUsage.STREAM_USAGE_MUSIC, // 已修复废弃 API
           rendererFlags: 0
         }
       };
 
       // 创建播放器实例
       this.audioRenderer = await audio.createAudioRenderer(rendererOptions);
+      // 启动播放器
       await this.audioRenderer.start();
 
-      // 2. 配置录音器参数 (AudioCapturerOptions)
+      // 2. 配置录音器参数
       let capturerOptions: audio.AudioCapturerOptions = {
         streamInfo: {
           samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
@@ -35,7 +37,6 @@ export class AudioManager {
           encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
         },
         capturerInfo: {
-          // API 10 标准写法: source
           source: audio.SourceType.SOURCE_TYPE_MIC,
           capturerFlags: 0
         }
@@ -49,40 +50,65 @@ export class AudioManager {
 
     } catch (e) {
       this.isRealDevice = false;
-      console.warn("Audio: 硬件初始化失败，切换为模拟器模式 (Mock Mode): " + JSON.stringify(e));
+      console.warn("Audio: 硬件初始化失败，切换为模拟器模式: " + JSON.stringify(e));
     }
   }
 
-  // 播放音频流
-  async play(buffer: ArrayBuffer) {
+  // 🔊 播放音频流
+  async writeBuffer(buffer: ArrayBuffer) {
     if (this.isRealDevice && this.audioRenderer) {
       try {
+        // 增加状态检查：如果播放器不是运行状态，尝试启动
+        if (this.audioRenderer.state !== audio.AudioState.STATE_RUNNING) {
+          await this.audioRenderer.start();
+        }
         await this.audioRenderer.write(buffer);
       } catch (e) {
-        console.error("Audio: 播放失败");
+        // 忽略写入过快或缓冲区满的错误
       }
-    } else {
-      console.info(`[模拟器] 假装正在播放音频... 长度: ${buffer.byteLength}`);
     }
   }
 
-  // 开始录音
+  // 🎤 开始录音
   async startRecording(onDataCallback: (buffer: ArrayBuffer) => void) {
     if (this.isRealDevice && this.audioCapturer) {
-      this.audioCapturer.on('readData', (buffer: ArrayBuffer) => {
-        onDataCallback(buffer);
-      });
-      await this.audioCapturer.start();
+      try {
+        // 只有在停止状态下才需要 start，如果是运行状态直接用
+        if (this.audioCapturer.state === audio.AudioState.STATE_STOPPED ||
+          this.audioCapturer.state === audio.AudioState.STATE_PREPARED) {
+          await this.audioCapturer.start();
+        }
+
+        // 先移除旧的监听，防止重复
+        this.audioCapturer.off('readData');
+
+        this.audioCapturer.on('readData', (buffer: ArrayBuffer) => {
+          if (buffer && buffer.byteLength > 0) {
+            onDataCallback(buffer);
+          }
+        });
+
+      } catch (e) {
+        console.error(`Audio: Start Record Error ${JSON.stringify(e)}`);
+      }
     } else {
-      console.warn("[模拟器] 无法录音，请使用 sendMockAudio 读取文件");
+      console.warn("[模拟器] 无法录音");
     }
   }
 
-  // 停止录音
+  // 🛑 停止录音
   async stopRecording() {
     if (this.isRealDevice && this.audioCapturer) {
-      await this.audioCapturer.stop();
-      this.audioCapturer.off('readData');
+      try {
+        // ✅ 修复点：AudioState 只有 STATE_RUNNING，没有 STATE_RECORDING
+        if (this.audioCapturer.state === audio.AudioState.STATE_RUNNING) {
+          await this.audioCapturer.stop();
+        }
+        // 停止后取消监听，避免后台占用
+        this.audioCapturer.off('readData');
+      } catch (e) {
+        console.error(`Audio: Stop Record Error ${JSON.stringify(e)}`);
+      }
     }
   }
 }
