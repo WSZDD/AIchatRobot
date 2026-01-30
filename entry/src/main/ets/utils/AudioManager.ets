@@ -4,31 +4,28 @@ export class AudioManager {
   private audioCapturer: audio.AudioCapturer | undefined = undefined;
   private audioRenderer: audio.AudioRenderer | undefined = undefined;
   private isRealDevice: boolean = false;
+  private isPlaying: boolean = false;
 
   // 初始化方法
   async init(context: Context) {
     try {
-      // 1. 配置播放器参数
+      // 1. 配置播放器 (TTS 专用 22050Hz)
       let rendererOptions: audio.AudioRendererOptions = {
         streamInfo: {
-          samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
+          samplingRate: 22050,
           channels: audio.AudioChannel.CHANNEL_1,
           sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
           encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
         },
         rendererInfo: {
           content: audio.ContentType.CONTENT_TYPE_SPEECH,
-          usage: audio.StreamUsage.STREAM_USAGE_MUSIC, // 已修复废弃 API
+          usage: audio.StreamUsage.STREAM_USAGE_MEDIA,
           rendererFlags: 0
         }
       };
-
-      // 创建播放器实例
       this.audioRenderer = await audio.createAudioRenderer(rendererOptions);
-      // 启动播放器
-      await this.audioRenderer.start();
 
-      // 2. 配置录音器参数
+      // 2. 配置录音器 (ASR 专用 16000Hz)
       let capturerOptions: audio.AudioCapturerOptions = {
         streamInfo: {
           samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
@@ -41,31 +38,40 @@ export class AudioManager {
           capturerFlags: 0
         }
       };
-
-      // 创建录音器实例
       this.audioCapturer = await audio.createAudioCapturer(capturerOptions);
 
       this.isRealDevice = true;
-      console.info("Audio: 硬件初始化成功 (真机模式)");
-
+      console.info("Audio: 硬件初始化成功");
     } catch (e) {
       this.isRealDevice = false;
-      console.warn("Audio: 硬件初始化失败，切换为模拟器模式: " + JSON.stringify(e));
+      console.warn("Audio: 初始化失败: " + JSON.stringify(e));
     }
   }
 
   // 🔊 播放音频流
-  async writeBuffer(buffer: ArrayBuffer) {
-    if (this.isRealDevice && this.audioRenderer) {
-      try {
-        // 增加状态检查：如果播放器不是运行状态，尝试启动
-        if (this.audioRenderer.state !== audio.AudioState.STATE_RUNNING) {
-          await this.audioRenderer.start();
-        }
-        await this.audioRenderer.write(buffer);
-      } catch (e) {
-        // 忽略写入过快或缓冲区满的错误
+  async play(buffer: ArrayBuffer) {
+    if (!this.isRealDevice || !this.audioRenderer) return;
+    try {
+      if (this.audioRenderer.state !== audio.AudioState.STATE_RUNNING) {
+        await this.audioRenderer.start();
       }
+      await this.audioRenderer.write(buffer);
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  // 🛑 打断播放
+  async stopPlayback() {
+    if (!this.isRealDevice || !this.audioRenderer) return;
+    try {
+      if (this.audioRenderer.state === audio.AudioState.STATE_RUNNING ||
+        this.audioRenderer.state === audio.AudioState.STATE_PAUSED) {
+        await this.audioRenderer.pause();
+        await this.audioRenderer.flush(); // 清空缓冲
+      }
+    } catch (e) {
+      console.error(`Audio Stop Error: ${JSON.stringify(e)}`);
     }
   }
 
@@ -73,26 +79,20 @@ export class AudioManager {
   async startRecording(onDataCallback: (buffer: ArrayBuffer) => void) {
     if (this.isRealDevice && this.audioCapturer) {
       try {
-        // 只有在停止状态下才需要 start，如果是运行状态直接用
+        await this.stopPlayback(); // 录音前先停止播放
         if (this.audioCapturer.state === audio.AudioState.STATE_STOPPED ||
           this.audioCapturer.state === audio.AudioState.STATE_PREPARED) {
           await this.audioCapturer.start();
         }
-
-        // 先移除旧的监听，防止重复
         this.audioCapturer.off('readData');
-
         this.audioCapturer.on('readData', (buffer: ArrayBuffer) => {
           if (buffer && buffer.byteLength > 0) {
             onDataCallback(buffer);
           }
         });
-
       } catch (e) {
-        console.error(`Audio: Start Record Error ${JSON.stringify(e)}`);
+        console.error(`Audio Record Error: ${JSON.stringify(e)}`);
       }
-    } else {
-      console.warn("[模拟器] 无法录音");
     }
   }
 
@@ -100,18 +100,13 @@ export class AudioManager {
   async stopRecording() {
     if (this.isRealDevice && this.audioCapturer) {
       try {
-        // ✅ 修复点：AudioState 只有 STATE_RUNNING，没有 STATE_RECORDING
         if (this.audioCapturer.state === audio.AudioState.STATE_RUNNING) {
           await this.audioCapturer.stop();
         }
-        // 停止后取消监听，避免后台占用
         this.audioCapturer.off('readData');
-      } catch (e) {
-        console.error(`Audio: Stop Record Error ${JSON.stringify(e)}`);
-      }
+      } catch (e) {}
     }
   }
 }
 
-// 导出单例
 export const audioManager = new AudioManager();

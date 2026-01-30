@@ -2,6 +2,7 @@ import socket from '@ohos.net.socket';
 import util from '@ohos.util';
 import promptAction from '@ohos.promptAction';
 import common from '@ohos.app.ability.common';
+import fs from '@ohos.file.fs'; // 🔥 引入文件系统
 import { BusinessError } from '@ohos.base';
 import { audioManager } from '../utils/AudioManager';
 
@@ -12,14 +13,13 @@ enum MessageType {
 }
 
 class ChatMessage {
-  id: string; // Changed to string for robust unique keys
+  id: string;
   type: MessageType;
   text: string;
   streaming: boolean;
   voiceDuration?: number;
 
   constructor(text: string, type: MessageType, streaming: boolean = false, duration: number = 0) {
-    // Unique ID: Timestamp + Random to prevent key collision during rapid updates
     this.id = `${new Date().getTime()}_${Math.floor(Math.random() * 10000)}`;
     this.text = text;
     this.type = type;
@@ -32,8 +32,8 @@ class ChatMessage {
 @Component
 struct Index {
   // =============================================================
-  // ⚠️ Server Configuration
-  private serverIp: string = '10.98.68.76';
+  // ⚠️ 服务器配置
+  private serverIp: string = '10.98.68.76'; // 请修改为您的实际 IP
   private serverPort: number = 8765;
   // =============================================================
 
@@ -48,7 +48,6 @@ struct Index {
   private startY: number = 0;
   private recordStartTime: number = 0;
 
-  // Track the ID of the current voice message being processed
   private currentVoiceMsgId: string = "";
   private botFinishTimer: number = -1;
 
@@ -59,15 +58,23 @@ struct Index {
   private reconnectTimer: number = -1;
   private recvBuffer: Uint8Array = new Uint8Array(0);
 
+  // 🔥 音频数据缓存
+  private pcmDataParts: Uint8Array[] = [];
+  private totalPcmLength: number = 0;
+
   aboutToAppear() {
     this.appendMessage(MessageType.BOT, "👋 你好！我是你的端侧智能助手。", false);
-    audioManager.init(getContext(this));
+
+    let context = getContext(this) as common.UIAbilityContext;
+    audioManager.init(context);
+
     this.textDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
     this.connectServer();
   }
 
   aboutToDisappear() {
     this.stopHeartbeat();
+    audioManager.stopPlayback();
     if (this.reconnectTimer !== -1) clearTimeout(this.reconnectTimer);
     if (this.tcpSocket) {
       try { this.tcpSocket.close(); } catch (e) {}
@@ -75,11 +82,109 @@ struct Index {
   }
 
   // =============================================================
-  // 🎨 UI Builder
+  // 💾 新增：保存 WAV 文件的逻辑 (已修改为合并保存)
+  // =============================================================
+
+  // 🛠️ 辅助函数：将分段的 PCM 数据合并成一个完整的 Uint8Array
+  mergePcmData(): Uint8Array {
+    // 1. 创建一个总长度的容器
+    let mergedData = new Uint8Array(this.totalPcmLength);
+    let offset = 0;
+
+    // 2. 依次拷贝每一段数据
+    for (let part of this.pcmDataParts) {
+      mergedData.set(part, offset);
+      offset += part.length;
+    }
+
+    return mergedData;
+  }
+
+  saveWavFile() {
+    if (this.totalPcmLength === 0) {
+      promptAction.showToast({ message: '没有接收到音频数据' });
+      return;
+    }
+
+    try {
+      let context = getContext(this) as common.UIAbilityContext;
+      // 使用时间戳防止文件名冲突
+      let fileName = `tts_full_${new Date().getTime()}.wav`;
+      let filePath = context.filesDir + '/' + fileName;
+
+      // 打开文件
+      let file = fs.openSync(filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+
+      // 🔥 第一步：合并数据
+      let fullPcmData = this.mergePcmData();
+
+      // 🔥 第二步：构建 WAV 头 (注意使用合并后的真实长度)
+      // 确保这里的 22050 与你服务端模型的采样率一致 (Huayan 模型通常是 22050)
+      let header = this.buildWavHeader(fullPcmData.length, 22050, 1, 16);
+
+      // 🔥 第三步：写入头 + 写入完整数据
+      fs.writeSync(file.fd, header.buffer);
+      fs.writeSync(file.fd, fullPcmData.buffer);
+
+      fs.closeSync(file);
+
+      console.info(`[AudioSaved] Path: ${filePath}, Size: ${fullPcmData.length + 44}`);
+      promptAction.showDialog({
+        title: '合并保存成功',
+        message: `文件已生成:\n${fileName}\n大小: ${(fullPcmData.length / 1024).toFixed(2)} KB\n\n导出命令:\nhdc file recv ${filePath} D:\\`,
+        buttons: [{ text: '确定', color: '#007DFF' }]
+      });
+
+      // 保存后清空缓存，准备下一次
+      this.pcmDataParts = [];
+      this.totalPcmLength = 0;
+
+    } catch (e) {
+      console.error(`Save file failed: ${JSON.stringify(e)}`);
+      promptAction.showToast({ message: '保存失败' });
+    }
+  }
+
+  // 构建标准 WAV 头的辅助函数
+  buildWavHeader(totalDataLen: number, sampleRate: number, channels: number, bitDepth: number): Uint8Array {
+    let byteRate = sampleRate * channels * bitDepth / 8;
+    let blockAlign = channels * bitDepth / 8;
+    let buffer = new ArrayBuffer(44);
+    let view = new DataView(buffer);
+
+    // RIFF chunk
+    this.writeString(view, 0, 'RIFF');
+    view.setUint32(4, 36 + totalDataLen, true); // File size - 8
+    this.writeString(view, 8, 'WAVE');
+
+    // fmt chunk
+    this.writeString(view, 12, 'fmt ');
+    view.setUint32(16, 16, true); // Subchunk1Size (16 for PCM)
+    view.setUint16(20, 1, true);  // AudioFormat (1 for PCM)
+    view.setUint16(22, channels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitDepth, true);
+
+    // data chunk
+    this.writeString(view, 36, 'data');
+    view.setUint32(40, totalDataLen, true);
+
+    return new Uint8Array(buffer);
+  }
+
+  writeString(view: DataView, offset: number, str: string) {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  }
+
+  // =============================================================
+  // 🎨 UI 构建
   // =============================================================
   @Builder MessageItem(msg: ChatMessage) {
     Row() {
-      // --- Bot (Left) ---
       if (msg.type === MessageType.BOT) {
         Column() {
           Text() {
@@ -94,13 +199,8 @@ struct Index {
         .shadow({ radius: 4, color: '#1a000000', offsetY: 2 })
         .constraintSize({ maxWidth: '80%' })
         .alignItems(HorizontalAlign.Start)
-      }
-
-      // --- User (Right) ---
-      else {
-        Column({ space: 6 }) { // Space between voice bar and text
-
-          // 1. Voice Bar (Only for voice messages)
+      } else {
+        Column({ space: 6 }) {
           if (msg.type === MessageType.USER_VOICE) {
             Row() {
               Text("(((").fontSize(14).fontColor(Color.White).rotate({ angle: 180 }).margin({right: 5})
@@ -113,15 +213,12 @@ struct Index {
             .width(60 + (msg.voiceDuration || 1) * 6)
             .alignSelf(ItemAlign.End)
           }
-
-          // 2. Text Content (Recognition Result or Text Message)
           if (msg.text && msg.text.length > 0) {
             Text(msg.text)
               .fontColor(Color.White)
               .fontSize(15)
               .lineHeight(22)
               .padding(10)
-              // Darker blue for recognition result to distinguish from voice bar
               .backgroundColor(msg.type === MessageType.USER_VOICE ? '#0066CC' : '#007DFF')
               .borderRadius(10)
               .alignSelf(ItemAlign.End)
@@ -138,7 +235,7 @@ struct Index {
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column() {
-        // Header
+        // 标题栏
         Row() {
           Column() {
             Text("RK3568 AI 助手").fontSize(18).fontWeight(FontWeight.Bold)
@@ -148,21 +245,27 @@ struct Index {
             }.margin({ top: 4 })
           }.alignItems(HorizontalAlign.Start)
           Blank()
+
+          // 🔥 修改：增加保存音频按钮
+          Button("💾 保存录音")
+            .height(32).fontSize(12).backgroundColor('#E0E0E0').fontColor('#333')
+            .margin({ right: 8 })
+            .onClick(() => { this.saveWavFile(); })
+
           Button("测试音频")
             .height(32).fontSize(12).backgroundColor('#E0E0E0').fontColor('#333')
             .onClick(() => { this.sendTestAudio(); })
         }.width('100%').padding(15).backgroundColor('#F1F3F5')
 
-        // Chat List
+        // 聊天列表
         List({ scroller: this.scroller }) {
-          // 🔥 Critical: Key includes text length to force update
           ForEach(this.messages, (msg: ChatMessage) => {
             ListItem() { this.MessageItem(msg) }
           }, (msg: ChatMessage) => `${msg.id}_${msg.text.length}_${msg.streaming}`)
         }
         .layoutWeight(1).backgroundColor('#F1F3F5').width('100%').padding({ bottom: 10 })
 
-        // Input Area
+        // 底部输入区
         Row() {
           Button({ type: ButtonType.Circle }) {
             Text(this.isVoiceMode ? "⌨️" : "🎙️").fontSize(20)
@@ -209,7 +312,7 @@ struct Index {
   }
 
   // =============================================================
-  // 🧠 Logic: Message Handling
+  // 🧠 消息处理逻辑
   // =============================================================
 
   handleReceivedMessage(text: string) {
@@ -220,12 +323,11 @@ struct Index {
     else if (text.startsWith("[DONE]:")) {
       let finalText = text.replace("[DONE]:", "").trim();
       this.updateVoiceMessage(finalText);
-      // We don't clear currentVoiceMsgId yet, waiting for [USER] confirmation or timeout
     }
     else if (text.startsWith("[USER]:")) {
       let userText = text.replace("[USER]:", "").trim();
-      this.updateVoiceMessage(userText); // Final confirmation
-      this.currentVoiceMsgId = "";       // Now we can stop tracking this voice bubble
+      this.updateVoiceMessage(userText);
+      this.currentVoiceMsgId = "";
     }
     else {
       if (text.includes("ping")) return;
@@ -248,18 +350,12 @@ struct Index {
     }
   }
 
-  // Update text of the tracked voice message
   updateVoiceMessage(newText: string) {
     if (this.messages.length === 0) return;
-
     let index = -1;
-
-    // 1. Try finding by ID
     if (this.currentVoiceMsgId !== "") {
       index = this.messages.findIndex(m => m.id === this.currentVoiceMsgId);
     }
-
-    // 2. Fallback: Find last USER_VOICE message
     if (index === -1) {
       for (let i = this.messages.length - 1; i >= 0; i--) {
         if (this.messages[i].type === MessageType.USER_VOICE) {
@@ -268,16 +364,13 @@ struct Index {
         }
       }
     }
-
     if (index !== -1) {
       let oldMsg = this.messages[index];
-      // Only update if text actually changed to avoid flicker
       if (oldMsg.text !== newText) {
         let newMsg = new ChatMessage(newText, MessageType.USER_VOICE, false, oldMsg.voiceDuration);
         newMsg.id = oldMsg.id;
-
         this.messages[index] = newMsg;
-        this.messages = this.messages.slice(); // Trigger UI Update
+        this.messages = this.messages.slice();
         this.scrollToBottom();
       }
     }
@@ -289,19 +382,16 @@ struct Index {
     let lastIndex = this.messages.length - 1;
     let lastMsg = this.messages[lastIndex];
 
-    // Create new Bot message if needed
     if (this.messages.length === 0 || lastMsg.type !== MessageType.BOT || !lastMsg.streaming) {
       this.appendMessage(MessageType.BOT, token, true);
     } else {
-      // Append to existing
       let newMsg = new ChatMessage(lastMsg.text + token, MessageType.BOT, true);
       newMsg.id = lastMsg.id;
       this.messages[lastIndex] = newMsg;
-      this.messages = this.messages.slice(); // Trigger UI Update
+      this.messages = this.messages.slice();
       this.scrollToBottom();
     }
 
-    // Increased timeout to 3s to handle slow edge inference
     this.botFinishTimer = setTimeout(() => {
       this.finishBotStreaming();
     }, 3000);
@@ -309,7 +399,6 @@ struct Index {
 
   finishBotStreaming() {
     if (this.botFinishTimer !== -1) clearTimeout(this.botFinishTimer);
-
     let lastIndex = this.messages.length - 1;
     if (lastIndex >= 0) {
       let lastMsg = this.messages[lastIndex];
@@ -317,7 +406,7 @@ struct Index {
         let newMsg = new ChatMessage(lastMsg.text, MessageType.BOT, false);
         newMsg.id = lastMsg.id;
         this.messages[lastIndex] = newMsg;
-        this.messages = this.messages.slice(); // Trigger UI Update to remove cursor
+        this.messages = this.messages.slice();
       }
     }
   }
@@ -335,7 +424,7 @@ struct Index {
   }
 
   // =============================================================
-  // 📡 Network Logic
+  // 📡 网络与 TTS 逻辑
   // =============================================================
 
   connectServer() {
@@ -367,22 +456,44 @@ struct Index {
     this.tcpSocket.on('message', (value: socket.SocketMessageInfo) => {
       let buffer = value.message as ArrayBuffer;
       let newPart = new Uint8Array(buffer);
+      // 简单的缓冲拼接
       let temp = new Uint8Array(this.recvBuffer.length + newPart.length);
       temp.set(this.recvBuffer, 0); temp.set(newPart, this.recvBuffer.length);
       this.recvBuffer = temp;
+
       while (this.recvBuffer.length >= 5) {
         let view = new DataView(this.recvBuffer.buffer, this.recvBuffer.byteOffset, this.recvBuffer.byteLength);
+        let msgType = view.getUint8(0);
         let bodyLen = view.getUint32(1);
         let packetLen = 1 + 4 + bodyLen;
+
         if (this.recvBuffer.length < packetLen) break;
-        let msgType = view.getUint8(0);
+
         let payload = this.recvBuffer.subarray(5, packetLen);
+
+        // --- 0x01: 文本消息 ---
         if (msgType === 0x01) {
           try {
             let text = this.textDecoder?.decode(payload) || "";
             this.handleReceivedMessage(text);
           } catch (e) {}
         }
+        // --- 0x03: TTS 音频数据 ---
+        else if (msgType === 0x03) {
+          // 1. 拷贝数据
+          let audioChunk = payload.slice(0); // Uint8Array
+          let chunkBuffer = audioChunk.buffer as ArrayBuffer;
+
+          // 2. 尝试播放 (如果有硬件)
+          audioManager.play(chunkBuffer);
+
+          // 3. 🔥 保存到内存数组 (供模拟器保存文件)
+          // 每次对话开始前，你可能需要手动点保存来清空之前的，或者
+          // 如果 this.totalPcmLength 很大，说明积攒了很多
+          this.pcmDataParts.push(audioChunk);
+          this.totalPcmLength += audioChunk.length;
+        }
+
         this.recvBuffer = this.recvBuffer.slice(packetLen);
       }
     });
@@ -404,6 +515,13 @@ struct Index {
   sendTextMessage() {
     if (!this.isConnected) { promptAction.showToast({ message: '请先连接' }); return; }
     if (this.inputText.trim() === "") return;
+
+    // [提示] 如果你想把多次对话的录音累加到同一个文件里，注释掉下面两行
+    this.pcmDataParts = [];
+    this.totalPcmLength = 0;
+
+    audioManager.stopPlayback();
+
     this.appendMessage(MessageType.USER_TEXT, this.inputText, false);
     this.sendPacket(0x01, this.inputText);
     this.inputText = "";
@@ -413,12 +531,17 @@ struct Index {
   handleVoiceTouch(event: TouchEvent) {
     if (!this.isConnected) return;
     if (event.type === TouchType.Down) {
+      audioManager.stopPlayback();
+
+      // [提示] 如果你想把多次对话的录音累加到同一个文件里，注释掉下面两行
+      this.pcmDataParts = [];
+      this.totalPcmLength = 0;
+
       this.isRecording = true; this.isCanceling = false;
       this.startY = event.touches[0].screenY;
       this.recordStartTime = new Date().getTime();
       this.finishBotStreaming();
 
-      // Start recording: append voice message immediately and capture ID
       this.currentVoiceMsgId = this.appendMessage(MessageType.USER_VOICE, "正在识别...", false, 0);
 
       audioManager.startRecording((buffer: ArrayBuffer) => {
@@ -437,14 +560,13 @@ struct Index {
         let duration = Math.ceil((new Date().getTime() - this.recordStartTime) / 1000);
         if (duration < 1) duration = 1;
 
-        // Update duration for the voice message
         let index = this.messages.findIndex(m => m.id === this.currentVoiceMsgId);
         if (index !== -1) {
           let oldMsg = this.messages[index];
           let newMsg = new ChatMessage(oldMsg.text, MessageType.USER_VOICE, false, duration);
           newMsg.id = oldMsg.id;
           this.messages[index] = newMsg;
-          this.messages = this.messages.slice(); // Force Refresh
+          this.messages = this.messages.slice();
         }
       } else {
         let index = this.messages.findIndex(m => m.id === this.currentVoiceMsgId);
@@ -461,13 +583,16 @@ struct Index {
   async sendTestAudio() {
     if (!this.isConnected) { promptAction.showToast({ message: '请先连接服务器' }); return; }
     try {
+      // 清空音频缓存
+      this.pcmDataParts = [];
+      this.totalPcmLength = 0;
+
       let context = getContext(this) as common.UIAbilityContext;
       let fileData = await context.resourceManager.getRawFileContent("test_16k.wav");
       let duration = Math.ceil(fileData.byteLength / 32000);
       if (duration < 1) duration = 1;
 
       this.finishBotStreaming();
-      // 🔥 Creating test voice message and saving ID
       this.currentVoiceMsgId = this.appendMessage(MessageType.USER_VOICE, "正在识别(测试)...", false, duration);
 
       let pcmData = fileData.byteLength > 44 ? fileData.slice(44) : fileData;
